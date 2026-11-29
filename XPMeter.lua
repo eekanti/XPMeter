@@ -12,7 +12,7 @@
 -- Styled through EllesmereUI's skinning API when it's installed; a plain flat dark look otherwise.
 
 local ADDON = ...
-local VERSION = "1.1.3"
+local VERSION = "1.1.4"
 
 local DEFAULTS = { shown = true, history = {}, collapsed = {} }
 local db                                  -- XPMeterDB (per character)
@@ -212,19 +212,57 @@ end
 -- Forever's loot chat lines can be secret (unreadable), so gold doesn't come from chat:
 -- Coin: your money going up while a loot window is open (or up to 2 s after it closes). A party member's
 --   coin share, which arrives without your loot window, comes from its chat line when that's readable.
--- Items: what's new in your bags while looting, valued once, when looted, at max(Auctionator's AH price,
---   vendor price); soulbound (bind on pickup) items can't be sold on the AH and grey (poor) items are vendor
+-- Items: what's new in your bags while looting, valued once, when looted, at max(usual AH price from
+--   Auctionator's scans, vendor price); soulbound (bind on pickup) items can't be sold on the AH and grey (poor) items are vendor
 --   trash, so both only count their vendor price.
 -- Quest rewards: QUEST_TURNED_IN's money, plus items new in your bags within 3 s of a turn-in.
 -- Money from selling to vendors or the AH, mail and trades is NOT counted: the items were already counted
 -- when looted, so counting the sale too would count them twice. Bag changes outside looting (buying, mail,
 -- crafting, trades) aren't counted either.
 local AUCTIONATOR_ID = "XPMeter"
+-- Auctionator's own price is the lowest listing in its LAST scan, so one odd scan (cheap ones bought out, a lone
+-- overpriced listing) sets it. Its scan history gives the usual price: the median of the daily lows over the last
+-- 5 scanned days, or the lowest of them with under 3 days. Returns price, days, number listed.
+local function UsualPrice(key)
+  local db = Auctionator.Database
+  local price = db:GetPrice(key)
+  if not price then return nil end
+  local lows, listed = {}, nil
+  for i, day in ipairs(db:GetPriceHistory(key)) do   -- newest first
+    if i > 5 then break end
+    lows[#lows + 1] = day.minSeen
+    listed = listed or day.available
+  end
+  table.sort(lows)
+  local n = #lows
+  if n == 0 then return price, 0, listed or 0 end
+  return n >= 3 and lows[math.ceil(n / 2)] or lows[1], n, listed or 0
+end
+local function UsualAHPrice(link)
+  local U, keys = Auctionator.Utilities, nil
+  U.DBKeyFromLink(link, function(k) keys = k end)   -- called at once when the item is loaded
+  if not keys or #keys == 0 then keys = { U.BasicDBKeyFromLink(link) } end
+  for i, key in ipairs(keys) do
+    local p, n, listed = UsualPrice(key)
+    if p then
+      -- gear "of the X" with a short history or 1-2 listings: an asking price nobody may pay, so no more than
+      -- the cheapest version of that item
+      local base = i < #keys and (n < 3 or listed <= 2) and UsualPrice(keys[#keys])
+      return base and math.min(p, base) or p
+    end
+  end
+end
+-- usual price, last scan's price (for debug)
 local function AHPrice(link)
   local api = Auctionator and Auctionator.API and Auctionator.API.v1
   if not (api and api.GetAuctionPriceByItemLink) then return nil end
-  local ok, p = pcall(api.GetAuctionPriceByItemLink, AUCTIONATOR_ID, link)
-  return ok and tonumber(p) or nil
+  local ok, last = pcall(api.GetAuctionPriceByItemLink, AUCTIONATOR_ID, link)
+  last = ok and tonumber(last) or nil
+  -- the history isn't in Auctionator's public API: if it ever changes, the last scan's price still works
+  local ok2, usual = pcall(UsualAHPrice, link)
+  if not ok2 then D("no price history:", tostring(usual)) end
+  usual = ok2 and tonumber(usual) or last
+  return usual and math.floor(usual + 0.5), last
 end
 local function VendorPrice(link, sell)
   if sell and sell > 0 then return sell end
@@ -254,7 +292,8 @@ local function AddItem(link, count, quest, tries)
   end
   local vendor = VendorPrice(link, sell)
   -- bind 1 = bind on pickup; quality 0 = poor (grey): both count their vendor price only
-  local ah = (bind ~= 1 and quality ~= 0) and AHPrice(link) or nil
+  local ah, last
+  if bind ~= 1 and quality ~= 0 then ah, last = AHPrice(link) end
   local each, src = vendor, "vendor"
   if ah and ah > vendor then each, src = ah, "ah" end
   local value = each * count
@@ -266,7 +305,7 @@ local function AddItem(link, count, quest, tries)
   local e = S.loot[id] or { link = link, count = 0, value = 0 }
   e.count, e.value, e.src = e.count + count, e.value + value, quest and "quest" or src
   S.loot[id] = e
-  D("counted", link, "x" .. count, "=", value, "copper (" .. (quest and "quest" or src) .. "; AH", ah, "vendor", vendor .. ")")
+  D("counted", link, "x" .. count, "=", value, "copper (" .. (quest and "quest" or src) .. "; AH usual", ah, "last scan", last, "vendor", vendor .. ")")
 end
 local function RetryPending()
   if #pending == 0 or not Running() then return end
@@ -276,6 +315,67 @@ end
 
 -- looting context: the loot window is open, or closed less than 2 s ago (bags and money update a moment later)
 local lootOpen, lootClosedAt = false, -100
+-- Loot that came out of an item was paid for by that item, which was already counted if you looted it:
+--   disenchanting, prospecting, milling: the materials aren't counted (the item keeps its looted value)
+--   opening a lockbox, clam or bag: what's inside counts, and the container's own counted value comes off
+local BREAK_SPELLS = { [13262] = true, [31252] = true, [51005] = true }   -- disenchant, prospecting, milling
+local breakAt = -100
+local opened         -- the container this loot window came from: { id, done }
+local function OnSpell(spellID)
+  if (issecretvalue and issecretvalue(spellID)) or not BREAK_SPELLS[spellID or 0] then return end
+  breakAt = GetTime()
+end
+-- the last bag you carry: the reagent bag where there is one, never the bank
+local function LastBag() return NUM_TOTAL_EQUIPPED_BAG_SLOTS or NUM_BAG_SLOTS or 4 end
+local function IsContainer(id)   -- right-click to open, so it has loot of its own
+  local C = C_Container
+  if not (C and C.GetContainerItemInfo and C.GetContainerNumSlots) then return false end
+  for bag = 0, LastBag() do
+    for slot = 1, C.GetContainerNumSlots(bag) or 0 do
+      local info = C.GetContainerItemInfo(bag, slot)
+      if info and info.itemID == id and info.hasLoot then return true end
+    end
+  end
+  return false
+end
+-- for a loot slot: "break" (don't count), or the itemID of the container it's in, or nil (mob, node, chest...)
+local function SlotSource(slot)
+  local guid
+  if GetLootSourceInfo then
+    local ok, g = pcall(GetLootSourceInfo, slot)
+    guid = ok and Readable(g) and g or nil
+  end
+  if guid and not guid:find("^Item%-") then return nil end
+  local breaking = GetTime() - breakAt <= 5
+  if breaking then return "break" end
+  if not guid then return nil end
+  local id
+  if C_Item and C_Item.GetItemIDByGUID then
+    local ok, i = pcall(C_Item.GetItemIDByGUID, guid)
+    id = ok and tonumber(i) or nil
+  end
+  if not id then return nil end
+  if IsContainer(id) then return id end
+  local instant = (C_Item and C_Item.GetItemInfoInstant) or GetItemInfoInstant
+  local class = instant and select(6, instant(id))
+  if class == 2 or class == 4 or class == 7 then return "break" end   -- weapon, armor, trade goods
+  return id
+end
+-- something was taken out of an opened container: its own value comes off, once per opening
+local function UncountContainer(o)
+  if not o or o.done or not Running() then return end
+  o.done = true
+  local e = S.loot[o.id]
+  if not e or e.count <= 0 then return end
+  local v = math.floor(e.value / e.count + 0.5)
+  local key = e.src == "quest" and "gQuest" or e.src == "ah" and "gAH" or "gVendor"
+  v = math.min(v, S[key])
+  S[key] = S[key] - v
+  S.items = math.max(0, S.items - 1)
+  e.count, e.value = e.count - 1, e.value - v
+  if e.count <= 0 then S.loot[o.id] = nil end
+  D("opened", e.link, "= its value comes off:", v, "copper")
+end
 local function Looting() return lootOpen or GetTime() - lootClosedAt <= 2 end
 local function QuestReward() return GetTime() - questAt <= 3 end
 
@@ -288,7 +388,7 @@ local function OnPlayerMoney()
     D("money +" .. d, not Running() and "(session not running: not counted)"
       or (Looting() and "while looting: counted" or "not looting: ignored"))
   end
-  if d > 0 and Running() and Looting() then S.gCoin = S.gCoin + d end
+  if d > 0 and Running() and Looting() then UncountContainer(opened); S.gCoin = S.gCoin + d end
 end
 
 -- a party member looted coin and you got a share: no loot window of yours, so read the chat line if we can
@@ -307,7 +407,7 @@ local function BagCounts()
   local out = {}
   local C = C_Container
   local numSlots = (C and C.GetContainerNumSlots) or GetContainerNumSlots
-  for bag = 0, NUM_BAG_SLOTS or 4 do
+  for bag = 0, LastBag() do
     for slot = 1, (numSlots and numSlots(bag)) or 0 do
       local id, n, link
       if C and C.GetContainerItemInfo then
@@ -339,10 +439,11 @@ local function Take(id, n, why)
   e.qty = e.qty - take
   if e.qty <= 0 then expected[id] = nil end
   D(why, e.link, "x" .. take)
-  if Running() then AddItem(e.link, take, false) else D("session not running: not counted") end
+  if Running() then UncountContainer(e.from); AddItem(e.link, take, false) else D("session not running: not counted") end
 end
 local function ReadLootSlots()
-  wipe(lootSlots)
+  wipe(lootSlots); opened = nil
+  local broke = false
   for id, e in pairs(expected) do if GetTime() - e.at > 5 then expected[id] = nil end end   -- leftovers
   local n = GetNumLootItems and GetNumLootItems() or 0
   for i = 1, n do
@@ -355,16 +456,28 @@ local function ReadLootSlots()
       qty = math.max(1, tonumber(qty) or 1)
       local id = Readable(link) and tonumber(link:match("item:(%d+)"))
       D("loot slot", i, link, "x" .. qty)
-      if id then
+      local src = SlotSource(i)
+      if src == "break" then
+        broke = true
+        D("slot", i, "is from disenchanting, prospecting or milling: not counted")
+      elseif id then
         lootSlots[i] = { id, qty }
+        if src then opened = opened or { id = src } end
         local e = expected[id]
-        if e then e.qty, e.at = e.qty + qty, GetTime() else expected[id] = { link = link, qty = qty, at = GetTime() } end
+        if e then e.qty, e.at = e.qty + qty, GetTime()
+        else e = { link = link, qty = qty, at = GetTime() }; expected[id] = e end
+        e.from = src and opened or nil
       else
         D("slot", i, "has no readable item link")
       end
+    else   -- coin: a container can hold nothing else
+      local src = SlotSource(i)
+      if type(src) == "number" then opened = opened or { id = src } end
     end
   end
+  if broke then breakAt = -100 end   -- one cast, one window
   D("loot window:", n, "slots")
+  return n > 0
 end
 local function OnLootSlotCleared(slot)
   local e = lootSlots[slot]
@@ -735,6 +848,7 @@ ev:RegisterEvent("LOOT_OPENED")
 ev:RegisterEvent("LOOT_CLOSED")
 ev:RegisterEvent("LOOT_SLOT_CLEARED")
 ev:RegisterEvent("BAG_UPDATE_DELAYED")
+ev:RegisterUnitEvent("UNIT_SPELLCAST_SUCCEEDED", "player")
 ev:RegisterEvent("GET_ITEM_INFO_RECEIVED")
 ev:RegisterEvent("PLAYER_LOGOUT")
 local reported = {}
@@ -775,7 +889,7 @@ local function OnEvent(_, event, a1, a2, a3)
   elseif event == "PLAYER_MONEY" then
     OnPlayerMoney(); Refresh()
   elseif event == "LOOT_READY" or event == "LOOT_OPENED" then
-    if not windowRead then ReadLootSlots(); windowRead = true end
+    if not windowRead then windowRead = ReadLootSlots() end   -- empty: not filled yet, read it on the next event
     lootOpen = true
   elseif event == "LOOT_SLOT_CLEARED" then
     OnLootSlotCleared(a1); Refresh()
@@ -784,6 +898,8 @@ local function OnEvent(_, event, a1, a2, a3)
     D("loot window closed")
   elseif event == "BAG_UPDATE_DELAYED" then
     OnBags(); Refresh()
+  elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
+    OnSpell(a3)
   elseif event == "GET_ITEM_INFO_RECEIVED" then
     RetryPending()
   elseif event == "PLAYER_LOGOUT" then
