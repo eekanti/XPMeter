@@ -19,6 +19,8 @@ and every copper you earn, and shows where they came from.
   - **Items (vendor)**: items with no AH price (or an AH price below vendor), soulbound items and grey items, at vendor price
   - **Quest rewards**: quest money plus the value of reward items
   - Hover an item row to see its most valuable items
+- **Items** (title bar button, or `/xpm items`): a scrollable window listing every item counted this session and its value, most valuable first
+- A sound when you loot an item worth 1g or more while a session runs (`/xpm sound` turns it on or off)
 - Selling to vendors or the AH, mail and trades are not counted: those items were already counted
   when looted, so counting the sale too would count them twice
 
@@ -36,8 +38,8 @@ A running session survives `/reload` and logging out; offline time is never coun
 
 ## Slash commands
 
-`/xpm` (or `/xpmeter`) shows or hides the window.
-`/xpm start | pause | resume | stop | reset | history | mini | debug`
+`/xpm` shows or hides the window.
+`/xpm start | pause | resume | stop | reset | history | items | mini | sound | debug`
 
 ## Look
 
@@ -46,6 +48,12 @@ accent and bar fill); a plain flat dark window otherwise. Item values come from
 Auctionator when it's installed; without it every item counts at vendor price.
 
 ## Changelog
+
+### 1.2.0 (2026-11-30 18:55 EST)
+- Items window: the new Items button in the title bar (or `/xpm items`) lists every item counted this session with its value, scrollable, most valuable first.
+- Different "of the X" versions of the same gear are listed separately.
+- A sound plays when you loot an item worth 1g or more while a session runs; `/xpm sound` turns it on or off.
+- `/xpm` is now the only slash command (`/xpmeter` is gone).
 
 ### 1.1.4 (2026-11-29 00:07 EST)
 - Fix: AH values came from the lowest listing in Auctionator's last scan, so one odd scan could price an item many times too high or low. They now use the usual price over the last 5 scanned days.

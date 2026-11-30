@@ -12,9 +12,9 @@
 -- Styled through EllesmereUI's skinning API when it's installed; a plain flat dark look otherwise.
 
 local ADDON = ...
-local VERSION = "1.1.4"
+local VERSION = "1.2.0"
 
-local DEFAULTS = { shown = true, history = {}, collapsed = {} }
+local DEFAULTS = { shown = true, history = {}, collapsed = {}, sound = true }
 local db                                  -- XPMeterDB (per character)
 local S                                   -- this session (db.s)
 local activeSince                         -- GetTime() when the current running stretch began
@@ -281,6 +281,18 @@ local function ItemInfo(link)
   return get(link)
 end
 
+-- a looted item worth 1g or more each (the value it's counted at) plays a sound; /xpm sound turns it off
+local SOUND_MIN = 10000
+local soundAt = -100
+local function LootSound()
+  if not PlaySound or GetTime() - soundAt < 0.5 then return end   -- several at once: one sound
+  local K = SOUNDKIT or {}
+  for _, id in ipairs({ K.UI_EPICLOOT_TOAST or 31578, K.LFG_REWARDS or 17316, K.RAID_WARNING or 8959 }) do
+    local ok, plays = pcall(PlaySound, id, "Master")
+    if ok and plays ~= false then soundAt = GetTime(); return end   -- this client may not have the first ones
+  end
+end
+
 local pending = {}   -- items whose info wasn't cached yet: { link, count, quest, tries }
 local function AddItem(link, count, quest, tries)
   if not Readable(link) then D("item link is secret, skipped"); return end
@@ -301,7 +313,10 @@ local function AddItem(link, count, quest, tries)
   elseif src == "ah" then S.gAH = S.gAH + value
   else S.gVendor = S.gVendor + value end
   S.items = S.items + count
+  if not quest and each >= SOUND_MIN and db.sound then LootSound() end
   local id = tonumber(link:match("item:(%d+)")) or link
+  local label = link:match("%[(.-)%]")
+  if S.loot[id] and S.loot[id].link:match("%[(.-)%]") ~= label then id = id .. ":" .. tostring(label) end   -- "of the X" versions
   local e = S.loot[id] or { link = link, count = 0, value = 0 }
   e.count, e.value, e.src = e.count + count, e.value + value, quest and "quest" or src
   S.loot[id] = e
@@ -661,8 +676,8 @@ local function ItemTip(row, which)
       GameTooltip:AddDoubleLine(e.link .. (e.count > 1 and (" x" .. e.count) or ""), Money(e.value), 1, 1, 1, 1, 1, 1)
     end
     if #list > 12 then GameTooltip:AddLine(("+ %d more"):format(#list - 12), 0.7, 0.7, 0.7) end
-    if which == "ah" then GameTooltip:AddLine("Valued at Auctionator's price when looted.", 0.7, 0.7, 0.7, true) end
-    if which == "vendor" then GameTooltip:AddLine("No AH price (or it was below vendor), or soulbound.", 0.7, 0.7, 0.7, true) end
+    if which == "ah" then GameTooltip:AddLine("Valued at the usual AH price when looted.", 0.7, 0.7, 0.7, true) end
+    if which == "vendor" then GameTooltip:AddLine("No AH price (or it was below vendor), soulbound, or grey.", 0.7, 0.7, 0.7, true) end
     GameTooltip:Show()
   end)
   row.hit:SetScript("OnLeave", function() GameTooltip:Hide() end)
@@ -689,6 +704,127 @@ miniBtn:SetScript("OnEnter", function(self)
 end)
 miniBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
+-- the items window: everything counted this session, most valuable first. Opens beside the main window and
+-- moves on its own; it draws ROWS lines and scrolls through the list with the wheel or the bar.
+local itemsWin = CreateFrame("Frame", "XPMeterItemsFrame", UIParent, "BackdropTemplate")
+local itemsX, RefreshItems, ToggleItems
+do
+  local ROWS, ROW_H, TOP = 14, 18, -54
+  local w = itemsWin
+  w:SetSize(300, -TOP + ROWS * ROW_H + 32); w:SetFrameStrata("MEDIUM"); w:Hide()
+  w:SetMovable(true); w:EnableMouse(true); w:RegisterForDrag("LeftButton"); w:SetClampedToScreen(true)
+  w:SetScript("OnDragStart", w.StartMoving)
+  w:SetScript("OnDragStop", function(self)
+    self:StopMovingOrSizing()
+    local point, _, rel, x, y = self:GetPoint()
+    db.itemsPos = { point, rel, x, y }
+  end)
+  local head = Text(w, "GameFontNormal"); head:SetPoint("TOPLEFT", PAD, -10); head:SetText("Session items")
+  itemsX = CreateFrame("Button", nil, w, "UIPanelCloseButton"); itemsX:SetSize(22, 22); itemsX:SetPoint("TOPRIGHT", -3, -3)
+  itemsX:SetScript("OnClick", function() w:Hide() end)
+  local colItem = Text(w, "GameFontDisableSmall"); colItem:SetPoint("TOPLEFT", PAD + 22, -38); colItem:SetText("Item")
+  local colVal = Text(w, "GameFontDisableSmall", 110, "RIGHT"); colVal:SetPoint("TOPRIGHT", -PAD - 10, -38); colVal:SetText("Value")
+  local empty = Text(w, "GameFontDisableSmall"); empty:SetPoint("TOPLEFT", PAD, TOP - 4); empty:SetText("Nothing looted yet.")
+  local sumText = Text(w); sumText:SetPoint("BOTTOMLEFT", PAD, PAD - 2)
+  local sumVal = Text(w, nil, 150, "RIGHT"); sumVal:SetPoint("BOTTOMRIGHT", -PAD - 10, PAD - 2)
+
+  local COLOR = { ah = GOLD[2], vendor = GOLD[3], quest = GOLD[4] }
+  local list, offset = {}, 0
+  local slider = CreateFrame("Slider", nil, w)
+  slider:SetOrientation("VERTICAL"); slider:SetSize(6, ROWS * ROW_H); slider:SetPoint("TOPRIGHT", -PAD + 4, TOP)
+  local track = slider:CreateTexture(nil, "BACKGROUND"); track:SetAllPoints(); track:SetColorTexture(1, 1, 1, 0.06)
+  slider:SetThumbTexture("Interface/BUTTONS/WHITE8X8")
+  local thumb = slider:GetThumbTexture(); thumb:SetSize(6, 30); thumb:SetVertexColor(1, 1, 1, 0.45)
+  slider:SetMinMaxValues(0, 0); slider:SetValueStep(1); slider:SetValue(0)
+
+  local lines = {}
+  for i = 1, ROWS do
+    local r = CreateFrame("Frame", nil, w); r:SetSize(300 - PAD * 2 - 10, ROW_H); r:SetPoint("TOPLEFT", PAD, TOP - (i - 1) * ROW_H)
+    r:EnableMouse(true)
+    r.dot = r:CreateTexture(nil, "ARTWORK"); r.dot:SetSize(3, 14); r.dot:SetPoint("LEFT", 0, 0)
+    r.icon = r:CreateTexture(nil, "ARTWORK"); r.icon:SetSize(14, 14); r.icon:SetPoint("LEFT", 6, 0); r.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+    r.val = Text(r, nil, 96, "RIGHT"); r.val:SetPoint("RIGHT", 0, 0)
+    r.name = Text(r); r.name:SetPoint("LEFT", 24, 0); r.name:SetPoint("RIGHT", r.val, "LEFT", -4, 0); r.name:SetWordWrap(false)
+    r:SetScript("OnEnter", function(self)
+      local e = self.entry
+      if not e then return end
+      GameTooltip:SetOwner(self, "ANCHOR_RIGHT"); GameTooltip:SetHyperlink(e.link)
+      GameTooltip:AddLine(" ")
+      GameTooltip:AddDoubleLine("XPMeter: " .. (COLOR[e.src] or GOLD[3]).label, "x" .. e.count, 1, 1, 1, 1, 1, 1)
+      if e.count > 1 then GameTooltip:AddDoubleLine("Each", Money(e.value / e.count), 0.7, 0.7, 0.7, 1, 1, 1) end
+      GameTooltip:AddDoubleLine("Counted", Money(e.value), 0.7, 0.7, 0.7, 1, 1, 1)
+      GameTooltip:Show()
+    end)
+    r:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    r:SetScript("OnMouseUp", function(self)   -- shift-click links it, like any item
+      if self.entry and HandleModifiedItemClick and IsModifiedClick and IsModifiedClick() then HandleModifiedItemClick(self.entry.link) end
+    end)
+    r:RegisterForDrag("LeftButton")
+    r:SetScript("OnDragStart", function() w:StartMoving() end)
+    r:SetScript("OnDragStop", function() w:GetScript("OnDragStop")(w) end)
+    lines[i] = r
+  end
+  w.lines, w.slider, w.sumText, w.sumVal = lines, slider, sumText, sumVal
+
+  local function Draw()
+    for i, r in ipairs(lines) do
+      local e = list[offset + i]
+      r.entry = e or false
+      if e then
+        local c = (COLOR[e.src] or GOLD[3]).color
+        r.dot:SetColorTexture(c[1], c[2], c[3], 1)
+        local id = tonumber(e.link:match("item:(%d+)"))
+        local icon = id and ((C_Item and C_Item.GetItemIconByID) or GetItemIcon)
+        r.icon:SetTexture(icon and icon(id) or 134400)   -- question mark
+        r.name:SetText(e.link:gsub("|H.-|h%[(.-)%]|h", "%1") .. (e.count > 1 and ("  |cFF888888x" .. Commas(e.count) .. "|r") or ""))
+        r.val:SetText(Money(e.value))
+        r:Show()
+      else r:Hide() end
+    end
+  end
+  local busy = false
+  local function ScrollTo(v)
+    offset = math.max(0, math.min(math.floor((v or 0) + 0.5), math.max(0, #list - ROWS)))
+    busy = true; slider:SetValue(offset); busy = false
+    Draw()
+  end
+  slider:SetScript("OnValueChanged", function(_, v) if not busy then ScrollTo(v) end end)
+  w:EnableMouseWheel(true)
+  w:SetScript("OnMouseWheel", function(_, d) ScrollTo(offset - d * 3) end)
+
+  function RefreshItems()
+    if not S or not w:IsShown() then return end
+    list = {}
+    local n, total = 0, 0
+    for _, e in pairs(S.loot) do
+      list[#list + 1] = e
+      n, total = n + e.count, total + e.value
+    end
+    table.sort(list, function(a, b)
+      if a.value ~= b.value then return a.value > b.value end
+      return a.link < b.link
+    end)
+    empty:SetShown(#list == 0)
+    sumText:SetText(("%s items (%d kinds)"):format(Commas(n), #list))
+    sumVal:SetText(Money(total))
+    local max = math.max(0, #list - ROWS)
+    busy = true; slider:SetMinMaxValues(0, max); busy = false
+    slider:SetShown(max > 0)
+    ScrollTo(offset)
+  end
+  w:SetScript("OnShow", function() offset = 0; RefreshItems() end)
+  function ToggleItems()
+    if w:IsShown() then w:Hide(); return end
+    w:ClearAllPoints()
+    local pos = db.itemsPos
+    if pos then w:SetPoint(pos[1], UIParent, pos[2] or pos[1], pos[3] or 0, pos[4] or 0)
+    else w:SetPoint("TOPLEFT", f, "TOPRIGHT", 6, 0) end
+    w:Show()
+  end
+end
+local itemsBtn = Btn("Items"); itemsBtn:SetSize(44, 16); itemsBtn:SetPoint("RIGHT", miniBtn, "LEFT", -4, 0)
+itemsBtn:SetScript("OnClick", function() ToggleItems() end)
+
 function Layout()
   local c = db and db.collapsed or {}
   xpBody:SetShown(not c.xp); goldBody:SetShown(not c.gold)
@@ -711,6 +847,7 @@ local function Tip(btn, head, body)
 end
 Tip(startBtn, "Start / Stop", "Start begins a new session from zero. Stop ends it, keeps its numbers on screen and saves it to /xpm history.")
 Tip(pauseBtn, "Pause / Resume", "While paused no XP, gold or time is counted.")
+Tip(itemsBtn, "Items", "Every item counted this session and its value.")
 Tip(resetBtn, "Reset", "Zeroes the time, XP and gold. A running or paused session keeps going from zero.")
 barHolder:EnableMouse(true)
 barHolder:SetScript("OnEnter", function(self)
@@ -731,6 +868,7 @@ local STATE = {
 local function SetEnabled(b, on) if on then b:Enable() else b:Disable() end end
 
 function Refresh()
+  RefreshItems()
   if not S or not f:IsShown() then return end
   local st = STATE[S.state] or STATE.stopped
   stateText:SetText(st[1]); stateText:SetTextColor(st[2], st[3], st[4]); stateDot:SetVertexColor(st[2], st[3], st[4], 1)
@@ -813,8 +951,8 @@ local function Accent()
 end
 local function ApplySkin(sk)
   skin = sk
-  sk.Shell(f)
-  sk.CloseButton(closeX)
+  sk.Shell(f); sk.Shell(itemsWin)
+  sk.CloseButton(closeX); sk.CloseButton(itemsX)
   for _, b in ipairs(buttons) do sk.Button(b); if sk.StateButtonLabel then sk.StateButtonLabel(b) end end
   sk.Panel(barHolder, { inset = true }); barBg:SetAlpha(0)
   if sk.ApplyBarFill then sk.ApplyBarFill(bar) end
@@ -827,7 +965,9 @@ if EllesmereUI and EllesmereUI.RegisterSkin then EllesmereUI.RegisterSkin(ADDON,
 local function PlainLook()   -- no EllesmereUI, or its skinning is off for XPMeter
   if skin then return end
   local flat = { bgFile = "Interface/BUTTONS/WHITE8X8", edgeFile = "Interface/BUTTONS/WHITE8X8", edgeSize = 1 }
-  f:SetBackdrop(flat); f:SetBackdropColor(0.06, 0.06, 0.07, 0.94); f:SetBackdropBorderColor(0, 0, 0, 1)
+  for _, win in ipairs({ f, itemsWin }) do
+    win:SetBackdrop(flat); win:SetBackdropColor(0.06, 0.06, 0.07, 0.94); win:SetBackdropBorderColor(0, 0, 0, 1)
+  end
   barHolder:SetBackdrop(flat); barHolder:SetBackdropColor(0, 0, 0, 0.5); barHolder:SetBackdropBorderColor(0, 0, 0, 1)
 end
 
@@ -919,7 +1059,7 @@ ev:SetScript("OnEvent", function(...)
   end
 end)
 
-C_Timer.NewTicker(1, function() RetryPending(); if f:IsShown() then Refresh() end end)
+C_Timer.NewTicker(1, function() RetryPending(); Refresh() end)
 
 ---------------------------------------------------------------- slash commands
 local function History()
@@ -939,7 +1079,7 @@ local function History()
   end
 end
 
-SLASH_XPMETER1, SLASH_XPMETER2 = "/xpm", "/xpmeter"
+SLASH_XPMETER1 = "/xpm"
 SlashCmdList.XPMETER = function(msg)
   local cmd = strtrim((msg or ""):lower())
   if cmd == "" or cmd == "toggle" then
@@ -954,11 +1094,16 @@ SlashCmdList.XPMETER = function(msg)
     db.debug = not db.debug
     Print("v" .. VERSION .. " debug " .. (db.debug and "on: loot something and the details print here." or "off.")
       .. ((db.debug and S.state ~= "running") and " The session isn't running, so nothing will be counted until you start or resume it." or ""))
+  elseif cmd == "items" then ToggleItems()
+  elseif cmd == "sound" then
+    db.sound = not db.sound
+    Print("sound for looted items worth 1g or more: " .. (db.sound and "on." or "off."))
+    if db.sound then LootSound() end
   elseif cmd == "mini" then
     local mini = not (db.collapsed.xp and db.collapsed.gold)
     db.collapsed.xp, db.collapsed.gold = mini, mini
     Layout()
   else
-    Print("v" .. VERSION .. "  /xpm [start | pause | resume | stop | reset | history | mini | debug]  (no argument shows or hides the window)")
+    Print("v" .. VERSION .. "  /xpm [start | pause | resume | stop | reset | history | items | mini | sound | debug]  (no argument shows or hides the window)")
   end
 end
